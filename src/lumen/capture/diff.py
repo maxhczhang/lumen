@@ -1,52 +1,31 @@
-"""Frame diffing — detect meaningful screen changes."""
+"""Frame-level change detection via hash comparison."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections import deque
 
-import numpy as np
-from PIL import Image
-
-
-@dataclass
-class DiffResult:
-    has_changed: bool
-    change_ratio: float
-    prev_frame: Image.Image | None
-    curr_frame: Image.Image
+from ..types import FrameHash
 
 
 class FrameDiffer:
-    """Compare consecutive frames and report pixel-level change ratio."""
+    """Ring buffer of recent frame hashes. Reports whether the screen changed."""
 
-    def __init__(self, threshold: float = 0.02) -> None:
-        self.threshold = threshold
-        self._prev: np.ndarray | None = None
+    def __init__(self, history_size: int = 5) -> None:
+        self._history: deque[FrameHash] = deque(maxlen=history_size)
+        self._last_change_ts: float = 0.0
 
-    def update(self, frame: Image.Image) -> DiffResult:
-        """Compare *frame* against the previous frame and return a DiffResult."""
-        curr_arr = np.asarray(frame.convert("RGB"), dtype=np.int16)
+    def push(self, frame: FrameHash) -> bool:
+        """Push a new frame hash. Returns True if screen content changed."""
+        if not self._history:
+            self._history.append(frame)
+            return True
 
-        if self._prev is None:
-            self._prev = curr_arr
-            return DiffResult(
-                has_changed=True,
-                change_ratio=1.0,
-                prev_frame=None,
-                curr_frame=frame,
-            )
+        changed = frame.hash_hex != self._history[-1].hash_hex
+        self._history.append(frame)
+        if changed:
+            self._last_change_ts = frame.timestamp
+        return changed
 
-        diff = np.abs(curr_arr - self._prev)
-        # A pixel "changed" if any channel moved by more than 10/255
-        changed_pixels = np.any(diff > 10, axis=2)
-        change_ratio = float(changed_pixels.mean())
-
-        prev_image = Image.fromarray(self._prev.astype(np.uint8))
-        result = DiffResult(
-            has_changed=change_ratio >= self.threshold,
-            change_ratio=change_ratio,
-            prev_frame=prev_image,
-            curr_frame=frame,
-        )
-        self._prev = curr_arr
-        return result
+    @property
+    def last_change_ts(self) -> float:
+        return self._last_change_ts
