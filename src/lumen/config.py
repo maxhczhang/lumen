@@ -25,6 +25,9 @@ class LumenConfig:
     mcp_port: int = field(
         default_factory=lambda: int(os.environ.get("LUMEN_MCP_PORT", "8765"))
     )
+    vision_cooldown: float = field(
+        default_factory=lambda: float(os.environ.get("LUMEN_VISION_COOLDOWN", "5.0"))
+    )
 
 
 # Singleton config instance

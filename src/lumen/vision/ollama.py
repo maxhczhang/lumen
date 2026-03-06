@@ -6,12 +6,17 @@ import asyncio
 import base64
 import io
 import json
+import logging
 import urllib.request
 
 from PIL import Image
 
-OLLAMA_URL = "http://localhost:11434"
-DEFAULT_MODEL = "qwen3.5:4b"
+from ..config import config
+
+logger = logging.getLogger(__name__)
+
+OLLAMA_URL = config.ollama_host
+DEFAULT_MODEL = config.vision_model
 DEFAULT_NUM_PREDICT = 48
 
 VISION_PROMPT = (
@@ -63,9 +68,16 @@ def _call_ollama(
         data=payload,
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        result = json.loads(resp.read().decode())
-    return result.get("message", {}).get("content", "")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            result = json.loads(resp.read().decode())
+        return result.get("message", {}).get("content", "")
+    except urllib.error.URLError as e:
+        logger.warning("Ollama unreachable at %s: %s", OLLAMA_URL, e)
+        return "[vision unavailable: Ollama not running]"
+    except Exception as e:
+        logger.warning("Ollama call failed: %s", e)
+        return f"[vision error: {e}]"
 
 
 async def describe_screen(

@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import time
+
+from AppKit import NSRunningApplication, NSApplicationActivateIgnoringOtherApps
+
+logger = logging.getLogger(__name__)
 
 from Quartz.CoreGraphics import (
     CGEventCreate,
@@ -102,6 +107,44 @@ _MODIFIER_FLAGS: dict[str, int] = {
 }
 
 
+# ── Window activation ─────────────────────────────────────────
+
+
+def activate_app(pid: int) -> bool:
+    """Bring a window's owning app to the front by PID.
+
+    Returns True if the activation succeeded.
+    """
+    app = NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+    if app is None:
+        return False
+    return app.activateWithOptions_(NSApplicationActivateIgnoringOtherApps)
+
+
+def activate_app_briefly(pid: int, restore_delay: float = 0.03) -> None:
+    """Activate an app just long enough for events to reach it, then restore focus.
+
+    Saves the current frontmost app, activates the target, waits briefly,
+    then re-activates the original app. Used for scroll events that need
+    the target app active but shouldn't permanently steal focus.
+    """
+    from AppKit import NSWorkspace
+
+    workspace = NSWorkspace.sharedWorkspace()
+    prev_app = workspace.frontmostApplication()
+
+    target = NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+    if target is None:
+        return
+
+    target.activateWithOptions_(NSApplicationActivateIgnoringOtherApps)
+    time.sleep(restore_delay)
+
+    # Restore the original foreground app
+    if prev_app is not None and prev_app.processIdentifier() != pid:
+        prev_app.activateWithOptions_(NSApplicationActivateIgnoringOtherApps)
+
+
 # ── Mouse actions ──────────────────────────────────────────────
 
 
@@ -184,12 +227,63 @@ def scroll(
     """
     if x is not None and y is not None:
         move_mouse(x, y)
-        time.sleep(0.05)
+        time.sleep(0.01)  # minimal settle — mouse move is near-instant
 
     event = CGEventCreateScrollWheelEvent(
         None, kCGScrollEventUnitLine, 2, delta_y, delta_x
     )
     CGEventPost(kCGHIDEventTap, event)
+
+
+def scroll_browser_js(app_name: str, delta_y: int = 0, delta_x: int = 0) -> bool:
+    """Scroll a browser window via JavaScript injection — no focus switch needed.
+
+    Uses AppleScript to run window.scrollBy() inside the browser process.
+    Works entirely in the background without activating the browser window.
+
+    Args:
+        app_name: Browser application name (e.g. "Google Chrome", "Safari").
+        delta_y: Pixels to scroll vertically. Positive = down, negative = up.
+        delta_x: Pixels to scroll horizontally. Positive = right, negative = left.
+
+    Returns True if the scroll succeeded.
+    """
+    import subprocess
+
+    # Lines per scroll → pixels (roughly 40px per line, matching browser default)
+    js = f"window.scrollBy({int(delta_x)}, {int(delta_y)})"
+
+    # Escape double quotes to prevent AppleScript injection
+    safe_app = app_name.replace('\\', '\\\\').replace('"', '\\"')
+
+    if app_name.lower() in ("safari",):
+        script = f'''
+            tell application "Safari"
+                do JavaScript "{js}" in current tab of front window
+            end tell
+        '''
+    else:
+        script = f'''
+            tell application "{safe_app}"
+                tell front window's active tab
+                    execute javascript "{js}"
+                end tell
+            end tell
+        '''
+
+    try:
+        result = subprocess.run(
+            ["osascript", "-e", script],
+            capture_output=True, timeout=2,
+        )
+        if result.returncode == 0:
+            return True
+        err = result.stderr.decode().strip() if result.stderr else ""
+        logger.debug("scroll_browser_js failed: %s", err)
+        return False
+    except Exception as e:
+        logger.debug("scroll_browser_js exception: %s", e)
+        return False
 
 
 # ── Keyboard actions ───────────────────────────────────────────

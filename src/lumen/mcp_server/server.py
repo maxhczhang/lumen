@@ -1,14 +1,16 @@
 """FastMCP server — Lumen v2 ambient display layer.
 
-8 tools for reading any window, OCR, input actions, and change detection.
+9 tools for reading any window, OCR, input actions, and change detection.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from typing import TYPE_CHECKING
+
 
 from mcp.server.fastmcp import FastMCP
 
@@ -16,6 +18,8 @@ from ..ax.reader import read_app_by_pid, read_frontmost_app
 from ..ax.serializer import snapshot_to_compact_text
 from ..ocr.engine import ocr_region, ocr_result_to_text, ocr_window
 from ..windows import find_window, list_windows
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from ..orchestrator import StateBus
@@ -80,6 +84,7 @@ async def get_screen_state(window: str | None = None) -> str:
     """
     loop = asyncio.get_event_loop()
 
+    w = None
     if window:
         w = await _resolve_window(window)
         if w is None:
@@ -92,13 +97,27 @@ async def get_screen_state(window: str | None = None) -> str:
 
     if snapshot.root:
         text = snapshot_to_compact_text(snapshot)
-        # Flag when AX tree is content-sparse (common for browsers)
-        if snapshot.element_count < 30:
-            text += (
-                f"\n\n[Note: Only {snapshot.element_count} elements found. "
-                "This app likely renders content outside the accessibility tree. "
-                "Use lumen_ocr_window() to read visible text instead.]"
-            )
+
+        # For browsers, AX only returns chrome-level info (tabs, URL bar).
+        # Auto-include fast OCR to capture actual web content.
+        is_browser_app = w is not None and _is_browser(w)
+        if is_browser_app or snapshot.element_count < 30:
+            try:
+                target = w if w is not None else await _resolve_window(snapshot.app_name)
+                if target is not None:
+                    ocr_result = await loop.run_in_executor(
+                        None, ocr_window, target, "fast"
+                    )
+                    ocr_text = ocr_result_to_text(ocr_result)
+                    del ocr_result  # free OCR regions immediately
+                    text += f"\n\n--- OCR Content ---\n{ocr_text}"
+            except Exception as e:
+                logger.debug("Auto-OCR failed: %s", e)
+                text += (
+                    f"\n\n[Note: Only {snapshot.element_count} elements found. "
+                    "Use lumen_ocr_window() to read visible text.]"
+                )
+
         return text
     return f"App: {snapshot.app_name} (AX unavailable — check permissions)"
 
@@ -191,7 +210,7 @@ async def lumen_click(x: float, y: float, window: str | None = None) -> str:
         window: Optional window name to click within. Coordinates become
                 relative to the window.
     """
-    from ..input.actions import click
+    from ..input.actions import activate_app, click
 
     loop = asyncio.get_event_loop()
 
@@ -199,6 +218,9 @@ async def lumen_click(x: float, y: float, window: str | None = None) -> str:
         w = await _resolve_window(window)
         if w is None:
             return f"No window found matching '{window}'"
+        # Activate the app so click events reach its window
+        await loop.run_in_executor(None, activate_app, w.owner_pid)
+        await asyncio.sleep(0.05)
         wx, wy, ww, wh = w.bounds
         screen_x = wx + x * ww
         screen_y = wy + y * wh
@@ -207,6 +229,132 @@ async def lumen_click(x: float, y: float, window: str | None = None) -> str:
 
     await loop.run_in_executor(None, click, screen_x, screen_y)
     return f"Clicked at ({screen_x:.0f}, {screen_y:.0f})"
+
+
+_BROWSER_NAMES = {"google chrome", "safari", "arc", "firefox", "brave browser", "microsoft edge", "chromium", "opera", "vivaldi"}
+
+_PIXELS_PER_LINE = 80  # how many pixels one "scroll line" maps to for JS scrolling
+
+
+def _is_browser(w) -> bool:
+    return w.owner_name.lower() in _BROWSER_NAMES
+
+
+def _content_center(w) -> tuple[float, float]:
+    """Return scroll coordinates targeting the content area of a window.
+
+    For browsers, offsets downward to clear the tab bar + address bar
+    (~90pt on Chrome). For other apps, uses the true center.
+    """
+    wx, wy, ww, wh = w.bounds
+    sx = wx + ww / 2
+    if _is_browser(w):
+        chrome_height = 90
+        content_top = wy + chrome_height
+        content_height = wh - chrome_height
+        sy = content_top + content_height / 2
+    else:
+        sy = wy + wh / 2
+    return sx, sy
+
+
+def _scroll_no_activate(w, direction: str, amount: int) -> None:
+    """Scroll a window via CGEvent WITHOUT activating it.
+
+    CGEvent scroll events are delivered to the window under the mouse cursor,
+    regardless of which app is frontmost. We just need to:
+    1. Save current mouse position
+    2. Move mouse to target window's content area
+    3. Fire scroll events
+    4. Restore mouse position
+
+    No focus switch, no activation — the frontmost app stays frontmost.
+    The only visible artifact is a brief mouse cursor jump.
+    """
+    from ..input.actions import get_mouse_position, move_mouse
+
+    from Quartz.CoreGraphics import (
+        CGEventCreateScrollWheelEvent,
+        CGEventPost,
+        kCGHIDEventTap,
+        kCGScrollEventUnitLine,
+    )
+
+    delta_y_lines, delta_x_lines = 0, 0
+    if direction == "down":
+        delta_y_lines = -amount
+    elif direction == "up":
+        delta_y_lines = amount
+    elif direction == "right":
+        delta_x_lines = -amount
+    elif direction == "left":
+        delta_x_lines = amount
+
+    sx, sy = _content_center(w)
+
+    # Save mouse position, move to target, scroll, restore mouse
+    orig_x, orig_y = get_mouse_position()
+    move_mouse(sx, sy)
+    time.sleep(0.02)  # let mouse settle
+
+    # Fire scroll events — split into smaller chunks for reliability
+    lines_per_event = 3
+    remaining_y = abs(delta_y_lines)
+    sign_y = -1 if delta_y_lines < 0 else 1
+    remaining_x = abs(delta_x_lines)
+    sign_x = -1 if delta_x_lines < 0 else 1
+
+    while remaining_y > 0 or remaining_x > 0:
+        chunk_y = min(remaining_y, lines_per_event) * sign_y if remaining_y > 0 else 0
+        chunk_x = min(remaining_x, lines_per_event) * sign_x if remaining_x > 0 else 0
+        event = CGEventCreateScrollWheelEvent(
+            None, kCGScrollEventUnitLine, 2, int(chunk_y), int(chunk_x)
+        )
+        CGEventPost(kCGHIDEventTap, event)
+        remaining_y -= min(remaining_y, lines_per_event)
+        remaining_x -= min(remaining_x, lines_per_event)
+        if remaining_y > 0 or remaining_x > 0:
+            time.sleep(0.01)  # small gap between chunks
+
+    time.sleep(0.02)  # let scroll register
+
+    # Restore original mouse position
+    move_mouse(orig_x, orig_y)
+
+
+async def _do_scroll(loop, w, direction: str, amount: int) -> None:
+    """Scroll a window WITHOUT stealing focus.
+
+    Priority:
+    1. JS injection via AppleScript (browsers, requires Chrome setting)
+    2. CGEvent scroll at cursor position (works if window is visible)
+    """
+    # Method 1: JS injection for browsers — completely invisible
+    if _is_browser(w):
+        from ..input.actions import scroll_browser_js
+
+        delta_y_lines = 0
+        if direction == "down":
+            delta_y_lines = -amount
+        elif direction == "up":
+            delta_y_lines = amount
+        delta_x_lines = 0
+        if direction == "right":
+            delta_x_lines = -amount
+        elif direction == "left":
+            delta_x_lines = amount
+
+        px_y = -delta_y_lines * _PIXELS_PER_LINE
+        px_x = -delta_x_lines * _PIXELS_PER_LINE
+        ok = await loop.run_in_executor(
+            None, scroll_browser_js, w.owner_name, px_y, px_x
+        )
+        if ok:
+            return
+
+    # Method 2: CGEvent scroll — move mouse to window, scroll, restore mouse
+    # No activation needed: CGEvent scroll targets window under cursor
+    await loop.run_in_executor(None, _scroll_no_activate, w, direction, amount)
 
 
 @mcp.tool()
@@ -225,28 +373,26 @@ async def lumen_scroll(
     from ..input.actions import scroll
 
     loop = asyncio.get_event_loop()
-    amount = max(1, min(10, int(amount)))
+    amount = max(1, min(20, int(amount)))
 
-    sx, sy = None, None
     if window:
         w = await _resolve_window(window)
         if w is None:
             return f"No window found matching '{window}'"
-        wx, wy, ww, wh = w.bounds
-        sx = wx + ww / 2
-        sy = wy + wh / 2
+        await _do_scroll(loop, w, direction, amount)
+    else:
+        # No window target — scroll at current mouse position
+        delta_y, delta_x = 0, 0
+        if direction == "down":
+            delta_y = -amount
+        elif direction == "up":
+            delta_y = amount
+        elif direction == "right":
+            delta_x = -amount
+        elif direction == "left":
+            delta_x = amount
+        await loop.run_in_executor(None, scroll, None, None, delta_y, delta_x)
 
-    delta_y, delta_x = 0, 0
-    if direction == "down":
-        delta_y = -amount
-    elif direction == "up":
-        delta_y = amount
-    elif direction == "right":
-        delta_x = -amount
-    elif direction == "left":
-        delta_x = amount
-
-    await loop.run_in_executor(None, scroll, sx, sy, delta_y, delta_x)
     target = f" in {window}" if window else ""
     return f"Scrolled {direction} by {amount}{target}"
 
@@ -268,31 +414,15 @@ async def lumen_scroll_and_read(
         direction: "up", "down", "left", or "right".
         amount: Number of scroll lines (1-10). Default 3.
     """
-    from ..input.actions import scroll
-
     w = await _resolve_window(window)
     if w is None:
         return f"No window found matching '{window}'"
 
     loop = asyncio.get_event_loop()
-    amount = max(1, min(10, int(amount)))
+    amount = max(1, min(20, int(amount)))
 
-    # Scroll at window center
-    wx, wy, ww, wh = w.bounds
-    sx, sy = wx + ww / 2, wy + wh / 2
-
-    delta_y, delta_x = 0, 0
-    if direction == "down":
-        delta_y = -amount
-    elif direction == "up":
-        delta_y = amount
-    elif direction == "right":
-        delta_x = -amount
-    elif direction == "left":
-        delta_x = amount
-
-    await loop.run_in_executor(None, scroll, sx, sy, delta_y, delta_x)
-    await asyncio.sleep(0.3)  # brief settle time for content to render
+    await _do_scroll(loop, w, direction, amount)
+    await asyncio.sleep(0.15)  # settle for content render
 
     result = await loop.run_in_executor(None, ocr_window, w, "fast")
     return f"Scrolled {direction} by {amount}.\n{ocr_result_to_text(result)}"

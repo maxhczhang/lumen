@@ -258,6 +258,7 @@ dependencies = [
     { name = "pyobjc-framework-applicationservices" },
     { name = "pyobjc-framework-cocoa" },
     { name = "pyobjc-framework-quartz" },
+    { name = "python-dotenv" },
 ]
 
 [package.dev-dependencies]
@@ -273,6 +274,7 @@ requires-dist = [
     { name = "pyobjc-framework-applicationservices", specifier = ">=12.0" },
     { name = "pyobjc-framework-cocoa", specifier = ">=12.0" },
     { name = "pyobjc-framework-quartz", specifier = ">=12.0" },
+    { name = "python-dotenv", specifier = ">=1.0" },
 ]
 
 [package.metadata.requires-dev]

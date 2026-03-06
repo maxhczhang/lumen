@@ -19,10 +19,10 @@ def main() -> None:
 
     # serve
     serve_p = sub.add_parser("serve", help="Start MCP server + capture daemon + vision model")
-    serve_p.add_argument("--port", type=int, default=None, help="MCP server port (default: 8765)")
+    serve_p.add_argument("--fps", type=float, default=10.0, help="Capture loop FPS (default: 10)")
 
     # capture
-    sub.add_parser("capture", help="Debug: print live structured descriptions to stdout")
+    sub.add_parser("capture", help="Debug: OCR the focused app and print to stdout")
 
     # demo
     sub.add_parser("demo", help="Print structured text stream to terminal (no MCP)")
@@ -30,7 +30,7 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.command == "serve":
-        asyncio.run(_serve(port=args.port))
+        asyncio.run(_serve(fps=args.fps))
     elif args.command == "capture":
         asyncio.run(_capture())
     elif args.command == "demo":
@@ -41,86 +41,58 @@ def main() -> None:
 # Subcommand implementations
 # ---------------------------------------------------------------------------
 
-async def _serve(port: int | None = None) -> None:
-    """Full system: MCP server + capture daemon + vision model."""
-    import uvicorn
+async def _serve(fps: float = 10.0) -> None:
+    """Full system: MCP server + capture loop + vision model."""
+    from .orchestrator import Orchestrator
 
-    from lumen.capture.daemon import ScreenCaptureDaemon
-    from lumen.mcp_server.server import LumenMCPServer
-    from lumen.vision.qwen import Qwen35VisionModel
-
-    vision = Qwen35VisionModel()
-    mcp = LumenMCPServer(port=port)
-    app = mcp.build_starlette_app()
-
-    async def on_frame(frame, diff):
-        description = await vision.describe(frame)
-        logger.info("screen: %s", description[:120])
-        await mcp.push_state(description)
-
-    daemon = ScreenCaptureDaemon()
-    await daemon.start(on_frame)
-    logger.info("Lumen MCP server starting on port %d …", mcp.port)
-
-    cfg = uvicorn.Config(app, host="0.0.0.0", port=mcp.port, log_level="warning")
-    server = uvicorn.Server(cfg)
-    try:
-        await server.serve()
-    finally:
-        await daemon.stop()
+    orc = Orchestrator(target_fps=fps)
+    logger.info("Starting Lumen MCP server (capture @ %.1f fps)", fps)
+    await orc.run()
 
 
 async def _capture() -> None:
-    """Debug mode: print structured descriptions to stdout."""
-    import datetime
+    """Debug mode: OCR the focused app window and print structured text."""
+    from .ocr.engine import ocr_result_to_text, ocr_window
+    from .windows import list_windows
 
-    from lumen.capture.daemon import ScreenCaptureDaemon
-    from lumen.vision.qwen import Qwen35VisionModel
-
-    vision = Qwen35VisionModel()
-
-    async def on_frame(frame, diff):
-        description = await vision.describe(frame)
-        ts = datetime.datetime.now().strftime("%H:%M:%S.%f")[:-3]
-        print(f"[{ts}] (Δ={diff.change_ratio:.2%})\n{description}\n")
-
-    daemon = ScreenCaptureDaemon()
-    await daemon.start(on_frame)
     logger.info("Capture mode — press Ctrl+C to stop")
     try:
         while True:
+            windows = list_windows()
+            if not windows:
+                print("No windows found")
+                await asyncio.sleep(1)
+                continue
+
+            # OCR the largest window
+            w = max(windows, key=lambda w: w.bounds[2] * w.bounds[3])
+            result = ocr_window(w, "fast")
+            text = ocr_result_to_text(result)
+            del result  # free OCR regions
+            print(f"\n── {w.owner_name}: {w.window_name} ──")
+            print(text)
             await asyncio.sleep(1)
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
-    finally:
-        await daemon.stop()
+    print("\nLumen stopped.")
 
 
 async def _demo() -> None:
-    """Demo mode: same as capture but with a friendlier header."""
-    import datetime
+    """Demo mode: vision model description of the screen."""
+    from .capture.frame import capture_frame
+    from .vision.ollama import describe_screen
 
-    from lumen.capture.daemon import ScreenCaptureDaemon
-    from lumen.vision.qwen import Qwen35VisionModel
-
-    vision = Qwen35VisionModel()
-    print("=== Lumen demo — structured text stream ===")
+    print("=== Lumen demo — vision model descriptions ===")
     print("Press Ctrl+C to stop\n")
 
-    async def on_frame(frame, diff):
-        description = await vision.describe(frame)
-        ts = datetime.datetime.now().strftime("%H:%M:%S")
-        print(f"── {ts} ── (changed {diff.change_ratio:.1%})")
-        print(description)
-        print()
-
-    daemon = ScreenCaptureDaemon()
-    await daemon.start(on_frame)
     try:
         while True:
-            await asyncio.sleep(1)
+            _, frame = capture_frame()
+            description = await describe_screen(frame)
+            del frame  # free the large image
+            print(description)
+            print()
+            await asyncio.sleep(3)
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
-    finally:
-        await daemon.stop()
-        print("\nLumen stopped.")
+    print("\nLumen stopped.")
